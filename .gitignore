@@ -1,0 +1,10 @@
+# Mai committare dati delle chat o export — possono contenere segreti/codice
+*.jsonl
+chat-exports/
+.claude/
+projects/
+
+# rumore comune
+__pycache__/
+*.pyc
+.DS_Store

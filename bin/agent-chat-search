@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+"""
+Search and read AI coding-assistant chat transcripts from the terminal.
+
+Sources (providers): Claude Code, GitHub Copilot (VSCode), OpenAI Codex CLI,
+Google Antigravity (agy CLI, app, IDE).
+Searches the *content* of messages (not just titles) and can render a full chat
+in a readable form. Works on the project matching the current working directory
+by default; use -a to span all projects.
+
+USAGE
+  agent-chat-search [find] [-s SRC] [-a] [-u] [-o] [-c N] [-f] [--no-sub] [--since T] [--until T] [--json] <terms...>
+  agent-chat-search list    [-s SRC] [-a] [-u] [--sub] [--since T] [--until T] [--json]
+  agent-chat-search read    [-s SRC] [-a] [-u] [--md] [-f] [--json] [-t]
+                      [--grep PAT [-A n] [-B n]] [--role user|assistant]
+                      [--last N] <id | id-prefix | title-substring>
+  agent-chat-search current [-s SRC] [-a] [-u] [--json]
+
+SOURCE (-s / --source)  which assistant(s) to look at. Default: all (current=claude)
+  claude | copilot | codex | agy | all  (comma-list ok, e.g. -s claude,copilot;
+                                        antigravity = agy)
+
+FIND  (default sub-command)
+  -a        search ALL projects (default: current project + nested repos/worktrees)
+  -u        also include ANCESTOR projects (e.g. the monorepo root above this repo)
+  -o        OR — match a chat with AT LEAST ONE term (default AND, all terms)
+  -c N      context chars around each match (default 120)
+  -f        also search tool calls / reasoning, not just message text
+  --no-sub  skip subagent transcripts (searched by default, tagged [claude:sub])
+  --since T / --until T    filter by last update: 30m|2h|7d or ISO date
+  --json    machine-readable output
+  One quoted arg = regex (invalid regex → literal); bare words = separate terms.
+
+LIST     list every chat of the project (recent first): date · id · title · [src]
+  --sub     also list subagent transcripts (hidden by default: they often
+            outnumber real sessions)
+CURRENT  print the most recent chat = the running session (default source: claude)
+READ     render an entire chat, chronological
+  --md      export to Markdown and open it in VSCode (default: pager/stdout)
+  -f        include tool calls / reasoning
+  --grep P  only messages matching P (regex; invalid regex → literal), with
+            [i/N] indices, "messaggi omessi" separators and highlight
+  -A n/-B n messages of context after/before each match (default 1/1)
+  --role R  user|assistant — alone: show only that role; with --grep: match
+            only that role (context still shows both)
+  --last N  only the LAST N messages of the view (chat tail without exporting;
+            composes with --grep/--role: applied to the resulting view)
+
+EXAMPLES
+  agent-chat-search list                         # all chats of the current project
+  agent-chat-search metadata refund              # AND search across all sources
+  agent-chat-search -s copilot spedizione        # only Copilot chats
+  agent-chat-search -o shipping spedizione       # OR search
+  agent-chat-search read 735becdb                # read a chat (id prefix)
+  agent-chat-search read 735b --grep refetch -B 2 -A 2   # search INSIDE a chat, with context
+  agent-chat-search current --json               # id/title of the current session
+
+NOTES
+  - Read-only. No network. Standard library only.
+  - Flags may come BEFORE the sub-command: `-u list` == `list -u` (the
+    sub-command is the first non-flag argument). To SEARCH for the literal
+    word "list"/"read"/"current", spell it out: `agent-chat-search find list`.
+  - Claude SUBAGENT transcripts (Task/workflow agents, stored under
+    <session>/subagents/) are indexed too: find searches them by default
+    (tag [claude:sub], title = Task description from the .meta.json),
+    list hides them unless --sub, read opens them by id (agent-…) or title.
+    In read, MAIN sessions win the title resolution: subagents are considered
+    only when no main session matches (so pre-existing `read <title>` calls
+    keep resolving exactly as before).
+  - "Current project" includes nested repos and .claude/worktrees/* (their chat
+    slugs start with this folder's slug). Untitled chats show as "(senza titolo)".
+  - Copilot user prompts are recorded reliably; assistant answers may be partial
+    (VSCode stores them in a low-level delta log). Reasoning/tools need -f.
+  - Codex is read from ~/.codex/sessions (absent = simply no results).
+  - Antigravity is read from ~/.gemini/antigravity-cli (agy), antigravity (app)
+    and antigravity-ide: transcripts in brain/<id>/, title, folder and parent
+    conversation from conversation_summaries.db (opened read-only). Its
+    subagents get the tag [agy:sub] like Claude's. -f adds the tool steps.
+"""
+import sys, os, re, json, glob, subprocess, datetime, time
+from urllib.parse import unquote
+
+HOME = os.path.expanduser("~")
+CLAUDE_BASE = os.path.join(HOME, ".claude", "projects")
+COPILOT_BASE = os.path.join(HOME, ".config", "Code", "User", "workspaceStorage")
+CODEX_BASE = os.path.join(HOME, ".codex", "sessions")
+AGY_BASE = os.path.join(HOME, ".gemini")
+# Antigravity: CLI (agy), app e IDE salvano le chat con la stessa struttura.
+AGY_APPS = ("antigravity-cli", "antigravity", "antigravity-ide")
+EXPORT_DIR = os.path.join(HOME, ".claude", "chat-exports")
+
+C = {"g": "\033[32m", "c": "\033[36m", "y": "\033[33m", "m": "\033[35m", "bl": "\033[34m",
+     "d": "\033[2m", "b": "\033[1m", "r": "\033[0m"}
+
+
+def slug(path):
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+def is_within(folder, root):
+    folder = folder.rstrip("/")
+    root = root.rstrip("/")
+    return folder == root or folder.startswith(root + "/")
+
+
+# Opzioni globali (settate in main): includi progetti antenati; filtri temporali;
+# orari per messaggio nel read (-t)
+INCLUDE_UP = False
+SINCE_TS = None
+UNTIL_TS = None
+WITH_TIMES = False
+
+
+def jopen(path):
+    """Apre un transcript senza mai fallire (o perdere la chat) per un byte rotto."""
+    return open(path, encoding="utf-8", errors="replace")
+
+
+def parse_when(v):
+    """30m|2h|7d relativi, oppure ISO-8601/epoch. Ritorna epoch seconds."""
+    m = re.fullmatch(r"(\d+)([smhd])", v)
+    if m:
+        return time.time() - int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    e = _to_epoch(v)
+    if e is None:
+        sys.exit(f"Valore temporale non valido: {v}")
+    return e
+
+
+def first_line(text, n=90):
+    t = re.sub(r"\s+", " ", text).strip()
+    return (t[:n] + "…") if len(t) > n else t
+
+
+def _to_epoch(v):
+    """Accept epoch seconds, epoch millis, or ISO-8601 string; return float|None."""
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e11 else float(v)
+    if isinstance(v, str):
+        try:
+            return datetime.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return None
+    return None
+
+
+def fmt_dt(e):
+    return datetime.datetime.fromtimestamp(e).strftime("%Y-%m-%d %H:%M") if e else "?"
+
+
+def iso_dt(e):
+    return datetime.datetime.fromtimestamp(e).isoformat(timespec="seconds") if e else None
+
+
+# ============================ CLAUDE ========================================
+
+def claude_chats(cwd, all_projects):
+    if all_projects:
+        dirs = sorted(glob.glob(os.path.join(CLAUDE_BASE, "*")))
+    else:
+        # Lo slug della cwd è PREFISSO degli slug dei suoi discendenti: con
+        # base e base-* si coprono repo annidati e .claude/worktrees/*; con -u
+        # anche gli antenati (es. la root del monorepo sopra questa repo).
+        base = slug(cwd)
+        dirs = []
+        for d in sorted(glob.glob(os.path.join(CLAUDE_BASE, "*"))):
+            name = os.path.basename(d)
+            if (name == base or name.startswith(base + "-")
+                    or (INCLUDE_UP and base.startswith(name + "-"))):
+                dirs.append(d)
+    out = []
+    for d in dirs:
+        for f in glob.glob(os.path.join(d, "*.jsonl")):
+            out.append({"provider": "claude", "id": os.path.basename(f)[:-6],
+                        "path": f, "mtime": os.path.getmtime(f)})
+        # Transcript dei SUBAGENT (fixer/reviewer lanciati via Task) e dei
+        # subagent dei Workflow: vivono in <sessionId>/subagents/, non nella
+        # root del progetto — senza questi glob la loro conoscenza era
+        # invisibile a find/list/read. Il pattern agent-* esclude da solo
+        # journal.jsonl e i sibling .meta.json. "sub" = id della sessione madre.
+        for pat in (os.path.join(d, "*", "subagents", "agent-*.jsonl"),
+                    os.path.join(d, "*", "subagents", "workflows", "*", "agent-*.jsonl")):
+            for f in glob.glob(pat):
+                parent = f.split(os.sep + "subagents" + os.sep)[0]
+                out.append({"provider": "claude", "id": os.path.basename(f)[:-6],
+                            "path": f, "mtime": os.path.getmtime(f),
+                            "sub": os.path.basename(parent)})
+    return out
+
+
+def claude_has_conversation(chat):
+    """False per i file-stub (solo eventi mode/file-history, zero messaggi):
+    il terminale ne crea a volte uno gemello con lo stesso ai-title, che
+    inquinerebbe list/current con titoli duplicati."""
+    try:
+        with jopen(chat["path"]) as fh:
+            for line in fh:
+                if '"type":"user"' in line or '"type":"assistant"' in line:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def claude_title(chat):
+    try:
+        with jopen(chat["path"]) as fh:
+            for line in fh:
+                if '"ai-title"' in line:
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if d.get("type") == "ai-title" and d.get("aiTitle"):
+                        return d["aiTitle"]
+    except Exception:
+        pass
+    # I subagent non hanno ai-title: il sibling .meta.json porta la
+    # description del Task che li ha lanciati (es. "review catena COD") —
+    # senza questo fallback list --sub mostrerebbe decine di "(senza titolo)".
+    if chat.get("sub"):
+        try:
+            with jopen(chat["path"][:-6] + ".meta.json") as fh:
+                d = json.load(fh)
+            if d.get("description"):
+                return d["description"]
+        except Exception:
+            pass
+        # I subagent dei Workflow hanno un meta SENZA description: come per
+        # copilot/codex, il titolo diventa la prima riga del prompt.
+        for role, text in claude_units(chat, False):
+            if role == "user" and text.strip():
+                return first_line(text)
+    return None
+
+
+def claude_created(chat):
+    try:
+        with jopen(chat["path"]) as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                e = _to_epoch(d.get("timestamp"))
+                if e:
+                    return e
+    except Exception:
+        pass
+    return None
+
+
+def _claude_blocks(d, include_tools):
+    t = d.get("type")
+    if t not in ("user", "assistant"):
+        return
+    content = d.get("message", {}).get("content")
+    if isinstance(content, str):
+        yield t, content
+        return
+    if not isinstance(content, list):
+        return
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        bt = b.get("type")
+        if bt == "text" and b.get("text"):
+            yield t, b["text"]
+        elif include_tools and bt == "thinking" and b.get("thinking"):
+            yield t + ":thinking", b["thinking"]
+        elif include_tools and bt == "tool_use":
+            yield t + ":tool", f"{b.get('name','')} {json.dumps(b.get('input', {}))[:4000]}"
+        elif include_tools and bt == "tool_result":
+            cc = b.get("content")
+            yield t + ":tool", cc if isinstance(cc, str) else json.dumps(cc)[:4000]
+
+
+def claude_units(chat, include_tools):
+    try:
+        with jopen(chat["path"]) as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                yield from _claude_blocks(d, include_tools)
+    except Exception:
+        return
+
+
+def claude_render(chat, include_tools):
+    title = None
+    out = []
+    try:
+        with jopen(chat["path"]) as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("type") == "ai-title" and d.get("aiTitle"):
+                    title = d["aiTitle"]; continue
+                t = d.get("type")
+                if t not in ("user", "assistant"):
+                    continue
+                content = d.get("message", {}).get("content")
+                blocks = content if isinstance(content, list) else (
+                    [{"type": "text", "text": content}] if isinstance(content, str) else [])
+                who = "👤 USER" if t == "user" else "🤖 ASSISTANT"
+                # -t: orario LOCALE del messaggio in testa (per auditare fasi/durate;
+                # il raw è ISO-UTC, l'header usa già l'ora locale)
+                if WITH_TIMES:
+                    e = _to_epoch(d.get("timestamp"))
+                    if e:
+                        who = f"[{datetime.datetime.fromtimestamp(e).strftime('%H:%M')}] {who}"
+                for b in blocks:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "text" and b.get("text", "").strip():
+                        out.append((who, b["text"].strip()))
+                    elif include_tools and bt == "thinking" and b.get("thinking", "").strip():
+                        out.append(("💭 thinking", b["thinking"].strip()))
+                    elif include_tools and bt == "tool_use":
+                        inp = json.dumps(b.get("input", {}), ensure_ascii=False)
+                        out.append((f"🔧 {b.get('name','tool')}", inp[:600]))
+                    elif include_tools and bt == "tool_result":
+                        cc = b.get("content")
+                        txt = cc if isinstance(cc, str) else json.dumps(cc, ensure_ascii=False)
+                        out.append(("📤 result", txt[:600].strip()))
+    except Exception:
+        pass
+    return title, out
+
+
+# ============================ COPILOT =======================================
+
+def _copilot_workspaces(cwd, all_projects):
+    for wj in glob.glob(os.path.join(COPILOT_BASE, "*", "workspace.json")):
+        try:
+            folder = json.load(open(wj)).get("folder", "")
+        except Exception:
+            continue
+        if folder.startswith("file://"):
+            folder = unquote(folder[7:])
+        if not folder:
+            continue
+        if all_projects or is_within(folder, cwd) or (INCLUDE_UP and is_within(cwd, folder)):
+            yield folder, os.path.dirname(wj)
+
+
+def copilot_chats(cwd, all_projects):
+    out = []
+    for folder, wsdir in _copilot_workspaces(cwd, all_projects):
+        for f in glob.glob(os.path.join(wsdir, "chatSessions", "*.jsonl")):
+            out.append({"provider": "copilot", "id": os.path.basename(f)[:-6],
+                        "path": f, "mtime": os.path.getmtime(f), "ws": wsdir})
+    return out
+
+
+def copilot_created(chat):
+    try:
+        for line in jopen(chat["path"]):
+            if '"creationDate"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("kind") == 0 and isinstance(r.get("v"), dict):
+                return _to_epoch(r["v"].get("creationDate"))
+            break
+    except Exception:
+        pass
+    return None
+
+
+def _copilot_turns(path):
+    """Return de-duplicated request turns (kind=2 records with a user message)."""
+    seen, order = {}, []
+    try:
+        for line in jopen(path):
+            if '"requestId"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("kind") != 2 or not isinstance(r.get("v"), list):
+                continue
+            for el in r["v"]:
+                if isinstance(el, dict) and isinstance(el.get("message"), dict):
+                    rid = el.get("requestId") or id(el)
+                    if rid not in seen:
+                        order.append(rid)
+                    seen[rid] = el
+    except Exception:
+        pass
+    return [seen[r] for r in order]
+
+
+def _md_str(v):
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict) and isinstance(v.get("value"), str):
+        return v["value"]
+    return ""
+
+
+def _copilot_response(el, include_tools):
+    """Return (answer_bits, extra_bits) from a turn's response parts."""
+    answer, extra = [], []
+    for part in el.get("response") or []:
+        if isinstance(part, str):
+            answer.append(part); continue
+        if not isinstance(part, dict):
+            continue
+        pk = part.get("kind")
+        if pk == "thinking":
+            if include_tools:
+                t = _md_str(part.get("value"))
+                if t.strip():
+                    extra.append("[reasoning] " + t)
+        elif pk in ("toolInvocationSerialized", "progressTaskSerialized"):
+            if include_tools:
+                name = ""
+                tsd = part.get("toolSpecificData")
+                if isinstance(tsd, dict):
+                    name = tsd.get("commandLine", {}).get("original", "") if isinstance(tsd.get("commandLine"), dict) else ""
+                name = name or part.get("toolId") or part.get("kind")
+                extra.append("[tool] " + str(name)[:200])
+        elif pk in (None, "markdownContent", "markdownVuln"):
+            t = _md_str(part.get("value")) or _md_str(part.get("content"))
+            if t.strip():
+                answer.append(t)
+    return answer, extra
+
+
+def _copilot_transcript(chat):
+    tp = os.path.join(chat["ws"], "GitHub.copilot-chat", "transcripts", chat["id"] + ".jsonl")
+    msgs = []
+    if os.path.isfile(tp):
+        try:
+            for line in jopen(tp):
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("type") == "assistant.message":
+                    c = d.get("data", {}).get("content")
+                    if isinstance(c, str) and c.strip():
+                        msgs.append(c)
+        except Exception:
+            pass
+    return msgs
+
+
+def copilot_title(chat):
+    for el in _copilot_turns(chat["path"]):
+        t = el.get("message", {}).get("text", "")
+        if t and t.strip():
+            return first_line(t)
+    return None
+
+
+def copilot_units(chat, include_tools):
+    any_answer = False
+    for el in _copilot_turns(chat["path"]):
+        ut = el.get("message", {}).get("text", "")
+        if ut.strip():
+            yield "user", ut
+        ans, extra = _copilot_response(el, include_tools)
+        for a in ans:
+            if a.strip():
+                any_answer = True
+                yield "assistant", a
+        for e in extra:
+            yield "assistant:tool", e
+    if not any_answer:
+        for m in _copilot_transcript(chat):
+            yield "assistant", m
+
+
+def copilot_render(chat, include_tools):
+    title = copilot_title(chat) or "(sessione senza messaggi)"
+    out = []
+    any_answer = False
+    for el in _copilot_turns(chat["path"]):
+        ut = el.get("message", {}).get("text", "")
+        if ut.strip():
+            out.append(("👤 USER", ut.strip()))
+        ans, extra = _copilot_response(el, include_tools)
+        for a in ans:
+            if a.strip():
+                any_answer = True
+                out.append(("🤖 ASSISTANT", a.strip()))
+        if include_tools:
+            for e in extra:
+                out.append(("🔧 tool", e))
+    if not any_answer:
+        tr = _copilot_transcript(chat)
+        for m in tr:
+            out.append(("🤖 ASSISTANT (transcript)", m.strip()))
+    return title, out
+
+
+# ============================ CODEX =========================================
+
+def _codex_meta(path):
+    ts = None
+    try:
+        for i, line in enumerate(jopen(path)):
+            if i > 8:
+                break
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if ts is None and isinstance(d.get("timestamp"), str):
+                ts = d["timestamp"]
+            for obj in (d, d.get("payload") if isinstance(d.get("payload"), dict) else {}):
+                if isinstance(obj, dict) and obj.get("cwd"):
+                    return {"cwd": obj["cwd"], "id": obj.get("id"),
+                            "ts": obj.get("timestamp") or ts}
+    except Exception:
+        pass
+    return {}
+
+
+def codex_created(chat):
+    return _to_epoch(_codex_meta(chat["path"]).get("ts"))
+
+
+def codex_chats(cwd, all_projects):
+    if not os.path.isdir(CODEX_BASE):
+        return []
+    out = []
+    for f in glob.glob(os.path.join(CODEX_BASE, "**", "*.jsonl"), recursive=True):
+        meta = _codex_meta(f)
+        fcwd = meta.get("cwd")
+        if all_projects or (fcwd and (is_within(fcwd, cwd) or (INCLUDE_UP and is_within(cwd, fcwd)))):
+            out.append({"provider": "codex",
+                        "id": meta.get("id") or os.path.basename(f)[:-6],
+                        "path": f, "mtime": os.path.getmtime(f)})
+    return out
+
+
+def _codex_content(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for it in content:
+            if isinstance(it, dict):
+                t = it.get("text") or it.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(it, str):
+                parts.append(it)
+        return "\n".join(parts)
+    return ""
+
+
+def _codex_messages(path, include_tools):
+    try:
+        for line in jopen(path):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            p = d.get("payload") if isinstance(d.get("payload"), dict) else d
+            if p.get("type") == "message":
+                yield p.get("role", "?"), _codex_content(p.get("content"))
+            elif include_tools and p.get("type") in ("function_call", "local_shell_call", "custom_tool_call"):
+                yield "tool", json.dumps(p, ensure_ascii=False)[:600]
+    except Exception:
+        return
+
+
+def codex_title(chat):
+    for role, text in _codex_messages(chat["path"], False):
+        if role == "user" and text.strip():
+            return first_line(text)
+    return None
+
+
+def codex_units(chat, include_tools):
+    for role, text in _codex_messages(chat["path"], include_tools):
+        if text.strip():
+            yield role, text
+
+
+def codex_render(chat, include_tools):
+    title = codex_title(chat) or "(sessione Codex)"
+    out = []
+    for role, text in _codex_messages(chat["path"], include_tools):
+        if not text.strip():
+            continue
+        who = {"user": "👤 USER", "assistant": "🤖 ASSISTANT",
+               "tool": "🔧 tool"}.get(role, role)
+        out.append((who, text.strip()))
+    return title, out
+
+
+# ============================ ANTIGRAVITY (agy) =============================
+
+def _agy_index(app_dir):
+    """id → {ws, title, parent}: conversation_summaries.db (sola lettura) e, per
+    le conversazioni che lì mancano, la cartella da history.jsonl."""
+    idx = {}
+    db = os.path.join(app_dir, "conversation_summaries.db")
+    if os.path.isfile(db):
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+            try:
+                rows = con.execute("SELECT conversation_id, title, workspace_uris, "
+                                   "parent_conversation_id FROM conversation_summaries").fetchall()
+            finally:
+                con.close()
+            for cid, title, uris, parent in rows:
+                try:
+                    ws = [unquote(u[7:]) if u.startswith("file://") else u
+                          for u in json.loads(uris or "[]")]
+                except Exception:
+                    ws = []
+                idx[cid] = {"ws": ws, "title": title or None, "parent": parent or None}
+        except Exception:
+            pass
+    try:
+        for line in jopen(os.path.join(app_dir, "history.jsonl")):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            cid, ws = d.get("conversationId"), d.get("workspace")
+            if isinstance(cid, str) and isinstance(ws, str):
+                e = idx.setdefault(cid, {"ws": [], "title": None, "parent": None})
+                if ws not in e["ws"]:
+                    e["ws"].append(ws)
+    except Exception:
+        pass
+    return idx
+
+
+def agy_chats(cwd, all_projects):
+    out = []
+    for app in AGY_APPS:
+        app_dir = os.path.join(AGY_BASE, app)
+        if not os.path.isdir(os.path.join(app_dir, "brain")):
+            continue
+        idx = _agy_index(app_dir)
+        for d in glob.glob(os.path.join(app_dir, "brain", "*")):
+            logs = os.path.join(d, ".system_generated", "logs")
+            path = next((p for p in (os.path.join(logs, "transcript.jsonl"),
+                                     os.path.join(logs, "transcript_full.jsonl"))
+                         if os.path.isfile(p)), None)
+            if not path:
+                continue
+            cid = os.path.basename(d)
+            meta = idx.get(cid, {})
+            ws = meta.get("ws") or []
+            if not all_projects and not any(
+                    is_within(w, cwd) or (INCLUDE_UP and is_within(cwd, w)) for w in ws):
+                continue
+            chat = {"provider": "agy", "id": cid, "path": path,
+                    "mtime": os.path.getmtime(path), "app_dir": app_dir,
+                    "title": meta.get("title")}
+            if meta.get("parent"):
+                chat["sub"] = meta["parent"]
+            out.append(chat)
+    return out
+
+
+def _agy_steps(chat, include_tools):
+    """(role, text, step). Un passo per riga JSONL: USER_INPUT = utente,
+    PLANNER_RESPONSE = assistente, ogni altro tipo è un tool (solo con -f, dal
+    transcript_full se c'è). Il prompt utente esce senza i metadati aggiunti."""
+    path = chat["path"]
+    full = os.path.join(os.path.dirname(path), "transcript_full.jsonl")
+    if include_tools and os.path.isfile(full):
+        path = full
+    known = {"step_index", "source", "type", "status", "created_at", "content",
+             "input_tokens", "cache_read_tokens", "output_tokens"}
+    try:
+        for line in jopen(path):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            t, c = d.get("type"), d.get("content")
+            text = c if isinstance(c, str) else (json.dumps(c, ensure_ascii=False) if c else "")
+            if t == "USER_INPUT":
+                m = re.search(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", text, re.S)
+                yield "user", (m.group(1) if m else text), d
+            elif t == "PLANNER_RESPONSE":
+                yield "assistant", text, d
+                if include_tools:
+                    for k, v in d.items():
+                        if k not in known and v not in (None, "", [], {}):
+                            yield "tool", f"{k} {json.dumps(v, ensure_ascii=False)[:4000]}", d
+            elif include_tools:
+                yield "tool", f"{str(t or 'step').lower()} {text[:4000]}", d
+    except Exception:
+        return
+
+
+def agy_title(chat):
+    if chat.get("title"):
+        return chat["title"]
+    try:
+        with open(os.path.join(chat["app_dir"], "annotations", chat["id"] + ".pbtxt"), "rb") as fh:
+            m = re.search(rb'title:\s*"((?:[^"\\]|\\.)*)"', fh.read())
+        if m:
+            import codecs
+            return codecs.escape_decode(m.group(1))[0].decode("utf-8", "replace")
+    except Exception:
+        pass
+    for role, text, _ in _agy_steps(chat, False):
+        if role == "user" and text.strip():
+            return first_line(text)
+    return None
+
+
+def agy_created(chat):
+    for _, _, d in _agy_steps(chat, True):
+        e = _to_epoch(d.get("created_at"))
+        if e:
+            return e
+    return None
+
+
+def agy_units(chat, include_tools):
+    for role, text, _ in _agy_steps(chat, include_tools):
+        if text.strip():
+            yield role, text
+
+
+def agy_render(chat, include_tools):
+    out = []
+    for role, text, d in _agy_steps(chat, include_tools):
+        if not text.strip():
+            continue
+        if role == "tool":
+            name, _, body = text.partition(" ")
+            out.append((f"🔧 {name}", body.strip()[:600]))
+            continue
+        who = "👤 USER" if role == "user" else "🤖 ASSISTANT"
+        if WITH_TIMES:
+            e = _to_epoch(d.get("created_at"))
+            if e:
+                who = f"[{datetime.datetime.fromtimestamp(e).strftime('%H:%M')}] {who}"
+        out.append((who, text.strip()))
+    return agy_title(chat) or "(sessione Antigravity)", out
+
+
+# ============================ REGISTRY ======================================
+
+PROVIDERS = {
+    "claude":  dict(chats=claude_chats,  title=claude_title,  units=claude_units,  render=claude_render,  created=claude_created),
+    "copilot": dict(chats=copilot_chats, title=copilot_title, units=copilot_units, render=copilot_render, created=copilot_created),
+    "codex":   dict(chats=codex_chats,   title=codex_title,   units=codex_units,   render=codex_render,   created=codex_created),
+    "agy":     dict(chats=agy_chats,     title=agy_title,     units=agy_units,     render=agy_render,     created=agy_created),
+}
+SOURCE_ALIASES = {"antigravity": "agy"}
+TAGCOL = {"claude": C["m"], "copilot": C["c"], "codex": C["y"], "agy": C["bl"]}
+
+
+def tag_of(chat):
+    """Tag sorgente per l'output umano: [claude], o [claude:sub] per i
+    transcript dei subagent (distinguibili a colpo d'occhio)."""
+    name = chat["provider"] + (":sub" if chat.get("sub") else "")
+    return f"{TAGCOL[chat['provider']]}[{name}]{C['r']}"
+
+
+def select_sources(argv):
+    """Pop -s/--source from argv; return (list_of_provider_names_or_None, argv)."""
+    names = None
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-s", "--source"):
+            if i + 1 >= len(argv):
+                sys.exit("-s/--source richiede un valore (claude|copilot|codex|agy|all)")
+            i += 1
+            names = argv[i]
+        elif a.startswith("--source="):
+            names = a.split("=", 1)[1]
+        else:
+            out.append(a)
+        i += 1
+    if names is None:
+        return None, out
+    if names.strip() == "all":
+        return list(PROVIDERS), out
+    picked = [SOURCE_ALIASES.get(n.strip(), n.strip()) for n in names.split(",")]
+    picked = [n for n in picked if n in PROVIDERS]
+    return (picked or list(PROVIDERS)), out
+
+
+def gather(sources, cwd, all_projects):
+    chats = []
+    for name in sources:
+        try:
+            chats += PROVIDERS[name]["chats"](cwd, all_projects)
+        except Exception:
+            continue
+    if SINCE_TS is not None:
+        chats = [c for c in chats if c["mtime"] >= SINCE_TS]
+    if UNTIL_TS is not None:
+        chats = [c for c in chats if c["mtime"] <= UNTIL_TS]
+    return chats
+
+
+def title_of(chat):
+    return PROVIDERS[chat["provider"]]["title"](chat)
+
+
+def created_of(chat):
+    try:
+        return PROVIDERS[chat["provider"]]["created"](chat)
+    except Exception:
+        return None
+
+
+# ============================ COMMANDS ======================================
+
+def _pop_flags(argv, names):
+    """Remove boolean flags in `names`; return (set_of_present, remaining)."""
+    present, rest = set(), []
+    for a in argv:
+        if a in names:
+            present.add(a)
+        else:
+            rest.append(a)
+    return present, rest
+
+
+def _pop_value(argv, name, default=None):
+    """Remove `name VALUE` from argv; return (value_or_default, remaining)."""
+    if name not in argv:
+        return default, argv
+    i = argv.index(name)
+    if i + 1 < len(argv):
+        return argv[i + 1], argv[:i] + argv[i + 2:]
+    return default, argv[:i]
+
+
+def cmd_find(argv, sources):
+    ctx = 120
+    if "-c" in argv:
+        k = argv.index("-c")
+        if k + 1 < len(argv):
+            try:
+                ctx = int(argv[k + 1]); del argv[k:k + 2]
+            except ValueError:
+                del argv[k:k + 1]
+        else:
+            del argv[k:k + 1]
+    flags, terms = _pop_flags(argv, {"-a", "-o", "-f", "--json", "--no-sub"})
+    all_projects, use_or, include_tools, as_json = (
+        "-a" in flags, "-o" in flags, "-f" in flags, "--json" in flags)
+    if not terms:
+        show_help(); sys.exit(1)
+
+    if len(terms) == 1:
+        try:
+            pats = [re.compile(terms[0], re.IGNORECASE)]
+        except re.error:
+            # regex invalida (es. parentesi non chiuse): ricerca letterale
+            pats = [re.compile(re.escape(terms[0]), re.IGNORECASE)]
+    else:
+        pats = [re.compile(re.escape(w), re.IGNORECASE) for w in terms]
+
+    def passes(matched):
+        return bool(matched) if use_or else all(p in matched for p in pats)
+
+    # Prefiltro economico (solo claude, solo termini letterali): se una parola
+    # non compare nel file grezzo non può comparire nei messaggi — si evita il
+    # json-parse riga per riga dei transcript che non possono matchare.
+    plain = [t.lower() for t in terms] if len(terms) > 1 else []
+
+    results = []
+    for ch in gather(sources, os.getcwd(), all_projects):
+        # I subagent SI CERCANO di default (la conoscenza dei fixer/reviewer
+        # deve essere trovabile); --no-sub li esclude se inondano i risultati.
+        if "--no-sub" in flags and ch.get("sub"):
+            continue
+        prov = PROVIDERS[ch["provider"]]
+        if plain and ch["provider"] == "claude":
+            try:
+                raw = jopen(ch["path"]).read().lower()
+            except Exception:
+                raw = ""
+            present = [w in raw for w in plain]
+            if (not any(present)) if use_or else (not all(present)):
+                continue
+        matched, snippets, seen = set(), [], set()
+        # I termini matchano anche il TITOLO della chat (prima si cercava solo
+        # nel contenuto: una chat trovata "per titolo" risultava introvabile)
+        title_early = title_of(ch)
+        if title_early:
+            for p in pats:
+                if p.search(title_early):
+                    matched.add(p)
+        try:
+            for role, text in prov["units"](ch, include_tools):
+                if not text:
+                    continue
+                hits = [(p, p.search(text)) for p in pats]
+                hits = [(p, m) for p, m in hits if m]
+                if not hits:
+                    continue
+                for p, _ in hits:
+                    matched.add(p)
+                m = min((m for _, m in hits), key=lambda x: x.start())
+                s = max(0, m.start() - ctx); e = min(len(text), m.end() + ctx)
+                snip = text[s:e].replace("\n", " ").strip()
+                key = (role, re.sub(r"\s+", " ", snip.lower())[:80])
+                if key in seen:
+                    continue
+                seen.add(key)
+                snippets.append((role, snip))
+        except Exception:
+            continue
+        if passes(matched):
+            if not snippets:
+                snippets = [("titolo", title_early or "")]
+            results.append((ch["mtime"], ch, title_early, snippets))
+    results.sort(key=lambda x: x[0], reverse=True)
+
+    if as_json:
+        print(json.dumps([dict({
+            "id": ch["id"], "provider": ch["provider"], "title": title,
+            "created": iso_dt(created_of(ch)), "updated": iso_dt(mt),
+            "matches": [{"role": r, "snippet": s} for r, s in snips],
+        }, **({"subagent_of": ch["sub"]} if ch.get("sub") else {}))
+            for mt, ch, title, snips in results], ensure_ascii=False, indent=2))
+        return
+    if not results:
+        print("No matches."); return
+    for mt, ch, title, snippets in results:
+        sub = f"  ·  sessione madre {ch['sub'][:8]}" if ch.get("sub") else ""
+        print(f"\n{C['g']}{C['b']}━━ {title or '(no title)'}{C['r']} {tag_of(ch)}")
+        print(f"   {C['d']}id {ch['id']}  ·  creata {fmt_dt(created_of(ch))}  ·  agg. {fmt_dt(mt)}{sub}{C['r']}")
+        for role, snip in snippets[:6]:
+            print(f"   {C['c']}{role:>16}{C['r']}  …{snip}…")
+        if len(snippets) > 6:
+            print(f"   {C['d']}... +{len(snippets)-6} more matches{C['r']}")
+    prog = os.path.basename(sys.argv[0])
+    print(f"\n{C['d']}{len(results)} chat matched. Read one with:  {prog} read <id>{C['r']}")
+
+
+def cmd_list(argv, sources):
+    flags, _ = _pop_flags(argv, {"-a", "--json", "--sub"})
+    all_projects, as_json = "-a" in flags, "--json" in flags
+    rows = []
+    for ch in gather(sources, os.getcwd(), all_projects):
+        # I subagent sono NASCOSTI di default (spesso superano 3:1 le sessioni
+        # vere e inonderebbero l'elenco); --sub li include, etichettati.
+        if ch.get("sub") and "--sub" not in flags:
+            continue
+        # Fuori i file-stub senza conversazione (duplicherebbero i titoli);
+        # dentro le chat senza titolo (sessioni giovani/subagent): nasconderle
+        # rendeva invisibili chat reali
+        if ch["provider"] == "claude" and not claude_has_conversation(ch):
+            continue
+        rows.append((ch["mtime"], ch, title_of(ch) or "(senza titolo)"))
+    rows.sort(key=lambda x: x[0], reverse=True)
+    if as_json:
+        print(json.dumps([dict({
+            "id": ch["id"], "provider": ch["provider"], "title": title,
+            "created": iso_dt(created_of(ch)), "updated": iso_dt(mt),
+        }, **({"subagent_of": ch["sub"]} if ch.get("sub") else {}))
+            for mt, ch, title in rows], ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print("No chats found."); return
+    print(f"{C['d']}{'creata':^16} {'aggiornata':^16}{C['r']}")
+    for mt, ch, title in rows:
+        sub = f"  {C['d']}madre {ch['sub'][:8]}{C['r']}" if ch.get("sub") else ""
+        dates = f"{C['d']}{fmt_dt(created_of(ch)):>16} {fmt_dt(mt):>16}{C['r']}"
+        print(f"{dates}  {C['c']}{ch['id']}{C['r']}  {C['b']}{title}{C['r']}  {tag_of(ch)}{sub}")
+    print(f"\n{C['d']}{len(rows)} chat(s).{C['r']}")
+
+
+def cmd_current(argv, sources):
+    flags, _ = _pop_flags(argv, {"-a", "--json"})
+    all_projects, as_json = "-a" in flags, "--json" in flags
+    best = None
+    for ch in sorted(gather(sources, os.getcwd(), all_projects), key=lambda c: -c["mtime"]):
+        # La più recente per mtime, anche senza titolo (una sessione appena
+        # nata non ha ancora l'ai-title: saltarla dava l'id sbagliato), ma
+        # MAI un file-stub senza conversazione né un subagent (la "sessione
+        # corrente" è per definizione una sessione principale).
+        if ch.get("sub"):
+            continue
+        if ch["provider"] == "claude" and not claude_has_conversation(ch):
+            continue
+        best = (ch["mtime"], ch)
+        break
+    if not best:
+        sys.exit("No chat found for this project.")
+    mt, ch = best
+    title = title_of(ch) or "(senza titolo)"
+    if as_json:
+        print(json.dumps({"id": ch["id"], "provider": ch["provider"],
+                          "title": title, "path": ch["path"],
+                          "created": iso_dt(created_of(ch)), "updated": iso_dt(mt)},
+                         ensure_ascii=False))
+    elif sys.stdout.isatty():
+        print(f"{C['c']}{ch['id']}{C['r']}  {C['b']}{title}{C['r']}  "
+              f"{TAGCOL[ch['provider']]}[{ch['provider']}]{C['r']}  "
+              f"{C['d']}(creata {fmt_dt(created_of(ch))} · agg. {fmt_dt(mt)}){C['r']}")
+    else:
+        print(ch["id"])
+
+
+def _resolve(ident, sources, all_projects):
+    chats = gather(sources, os.getcwd(), all_projects)
+    low = ident.lower()
+    byid = [c for c in chats if c["id"].lower().startswith(low)]
+    cands = byid or [c for c in chats if low in (title_of(c) or "").lower()]
+    # Le sessioni PRINCIPALI vincono la risoluzione: i subagent entrano nel
+    # pool solo se nessuna principale matcha. Senza questa precedenza,
+    # indicizzare i subagent rompeva `read <titolo>` preesistenti (un titolo
+    # prima univoco collideva con la description di un subagent → rc=1).
+    # I subagent restano leggibili per id (`agent-…`, mai ambiguo con gli
+    # UUID delle sessioni) o per titolo quando nessuna principale matcha.
+    main = [c for c in cands if not c.get("sub")]
+    if main:
+        cands = main
+    if not cands:
+        sys.exit(f"No chat matches '{ident}'. Try -a or a different source (-s).")
+    if len(cands) > 1:
+        print("Multiple chats match — be more specific:")
+        for c in cands:
+            sub = f"  ·  sessione madre {c['sub'][:8]}" if c.get("sub") else ""
+            print(f"  {c['id']}  {tag_of(c)}  {title_of(c) or ''}{sub}")
+        sys.exit(1)
+    return cands[0]
+
+
+def cmd_read(argv, sources):
+    global WITH_TIMES
+    # accetta anche la forma attaccata -A2/-B2 (normalizzata in coppie)
+    argv = [p for a in argv for p in
+            ([a[:2], a[2:]] if re.fullmatch(r"-[AB]\d+", a) else [a])]
+    grep, argv = _pop_value(argv, "--grep")
+    ctx_a, argv = _pop_value(argv, "-A", "1")
+    ctx_b, argv = _pop_value(argv, "-B", "1")
+    role, argv = _pop_value(argv, "--role")
+    last_raw, argv = _pop_value(argv, "--last")
+    last_n = None
+    if last_raw is not None:
+        try:
+            last_n = max(1, int(last_raw))
+        except ValueError:
+            sys.exit("--last richiede un intero positivo (numero di messaggi finali)")
+    flags, rest = _pop_flags(argv, {"-a", "--md", "-f", "--json", "-t"})
+    all_projects = "-a" in flags
+    as_md, include_tools, as_json = "--md" in flags, "-f" in flags, "--json" in flags
+    WITH_TIMES = "-t" in flags
+    ident = " ".join(rest).strip()
+    if not ident:
+        show_help(); sys.exit(1)
+
+    chat = _resolve(ident, sources, all_projects)
+    title, out = PROVIDERS[chat["provider"]]["render"](chat, include_tools)
+    # Il render pesca solo l'ai-title: per i subagent (che non ne hanno)
+    # il titolo arriva dal fallback di claude_title (description del meta).
+    title = title or title_of(chat)
+    sid, path = chat["id"], chat["path"]
+
+    # --grep: solo i messaggi che matchano, con contesto in MESSAGGI (-B/-A);
+    # --role da solo: mostra solo quel ruolo. La vista è (indice, who, text)
+    # così il terminale può numerare e segnare i buchi.
+    def _int(v, d):
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError):
+            return d
+    ctx_a, ctx_b = _int(ctx_a, 1), _int(ctx_b, 1)
+    def role_ok(w):
+        return (not role) or w.startswith("👤" if role.lower().startswith("u") else "🤖")
+    total, pat, matched_set = len(out), None, set()
+    if grep:
+        try:
+            pat = re.compile(grep, re.IGNORECASE)
+        except re.error:
+            pat = re.compile(re.escape(grep), re.IGNORECASE)
+        matched_set = {i for i, (w, t) in enumerate(out) if role_ok(w) and pat.search(t)}
+        if not matched_set:
+            print(f"Nessun messaggio matcha «{grep}» ({total} messaggi in \"{title or sid}\").")
+            return
+        keep = set()
+        for i in matched_set:
+            keep.update(range(max(0, i - ctx_b), min(total, i + ctx_a + 1)))
+        view = [(i, out[i][0], out[i][1]) for i in sorted(keep)]
+    elif role:
+        view = [(i, w, t) for i, (w, t) in enumerate(out) if role_ok(w)]
+    else:
+        view = [(i, w, t) for i, (w, t) in enumerate(out)]
+
+    # --last N: coda della vista (qualunque essa sia: piena, --role o --grep) —
+    # leggere la fine di una chat lunga senza esportarla e affettarla a mano.
+    last_trimmed = 0
+    if last_n is not None and len(view) > last_n:
+        last_trimmed = len(view) - last_n
+        view = view[-last_n:]
+
+    if as_json:
+        print(json.dumps(dict({"id": sid, "provider": chat["provider"], "title": title,
+                               "path": path, "total_messages": total,
+                               "messages": [dict({"i": i, "who": w, "text": t},
+                                                 **({"match": i in matched_set} if grep else {}))
+                                            for i, w, t in view]},
+                              **({"subagent_of": chat["sub"]} if chat.get("sub") else {})),
+                         ensure_ascii=False, indent=2))
+        return
+
+    if as_md:
+        os.makedirs(EXPORT_DIR, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9]+", "-", (title or sid)).strip("-")[:60]
+        dest = os.path.join(EXPORT_DIR, f"{safe}__{sid[:8]}.md")
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(f"# {title or '(no title)'}\n\n")
+            kind = "subagent" if chat.get("sub") else "session"
+            fh.write(f"> {chat['provider']} · {kind} `{sid}`  ·  `{path}`\n\n")
+            if chat.get("sub"):
+                fh.write(f"> sessione madre `{chat['sub']}`\n\n")
+            if grep:
+                fh.write(f"> filtro: `--grep {grep}` (-B {ctx_b} -A {ctx_a}) — {len(view)}/{total} messaggi\n\n")
+            if last_n is not None:
+                fh.write(f"> filtro: `--last {last_n}` — ultimi {len(view)}/{total} messaggi\n\n")
+            fh.write("---\n\n")
+            for i, who, text in view:
+                fh.write(f"### [{i + 1}/{total}] {who}\n\n{text}\n\n")
+        print(f"Exported: {dest}")
+        try:
+            subprocess.run(["code", dest], check=False)
+        except FileNotFoundError:
+            print("(`code` not on PATH — open the file above manually.)")
+        return
+
+    tty = sys.stdout.isatty()
+    def col(code, s):
+        return f"{code}{s}{C['r']}" if tty else s
+    created = created_of(chat)
+    dur = ""
+    if created and chat["mtime"] > created:
+        mins = (chat["mtime"] - created) / 60
+        dur = f" · durata {int(mins // 60)}h {int(mins % 60)}m" if mins >= 60 else f" · durata {mins:.0f}m"
+    who_line = (f"{chat['provider']} · subagent {sid} · sessione madre {chat['sub']}"
+                if chat.get("sub") else f"{chat['provider']} · session {sid}")
+    lines = [col(C["g"] + C["b"], title or "(no title)"),
+             col(C["d"], who_line),
+             col(C["d"], f"creata {fmt_dt(created)} · aggiornata {fmt_dt(chat['mtime'])}{dur}"),
+             col(C["d"], path), ""]
+    if grep:
+        lines.insert(4, col(C["m"], f"{len(matched_set)} match per «{grep}» · contesto -B {ctx_b} -A {ctx_a} · mostro {len(view)}/{total} messaggi"))
+        lines.insert(5, "")
+    if last_n is not None:
+        lines.insert(4, col(C["m"], f"--last {last_n} · mostro gli ultimi {len(view)}/{total} messaggi"))
+        lines.insert(5, "")
+    show_idx = bool(grep or role or last_n is not None)
+    # con --last il buco sta PRIMA del primo mostrato: prev=-1 fa emettere subito
+    # il marcatore "(k messaggi omessi)"
+    prev = -1 if last_trimmed else None
+    for i, who, text in view:
+        if show_idx and prev is not None and i > prev + 1:
+            lines.append(col(C["d"], f"· · · ({i - prev - 1} messaggi omessi)"))
+            lines.append("")
+        prev = i
+        c = C["c"] if who.startswith("👤") else (C["y"] if who.startswith("🤖") else C["d"])
+        shown = text
+        if pat is not None and i in matched_set and tty:
+            # evidenzia i match in reverse-video (solo a terminale)
+            shown = pat.sub(lambda m: f"\033[7m{m.group(0)}\033[27m", text)
+        prefix = col(C["d"], f"[{i + 1}/{total}] ") if show_idx else ""
+        lines.append(prefix + col(c + C["b"], who))
+        lines.append(shown)
+        lines.append("")
+    payload = "\n".join(lines)
+    if not tty:
+        print(payload); return
+    try:
+        p = subprocess.Popen(os.environ.get("PAGER", "less -R").split(), stdin=subprocess.PIPE)
+        p.communicate(payload.encode("utf-8"))
+    except (FileNotFoundError, BrokenPipeError):
+        print(payload)
+
+
+# ============================ MAIN ==========================================
+
+def show_help():
+    print(__doc__.replace("agent-chat-search", os.path.basename(sys.argv[0])))
+
+
+# Flag che consumano un valore: nello scan del sottocomando va saltato anche
+# il loro argomento (altrimenti `--grep list <id>` leggerebbe "list" come comando)
+VALUE_FLAGS = {"-s", "--source", "--since", "--until", "-c", "-A", "-B",
+               "--grep", "--role", "--last"}
+
+
+def _split_sub(argv):
+    """Il sottocomando è il PRIMO token non-flag, ovunque si trovi: così
+    `-u list` equivale a `list -u` (prima i flag davanti al sottocomando lo
+    trasformavano in una find silenziosa della parola "list"). Fallback: find,
+    come sempre. Per CERCARE la parola "list"/"read"/"current": `find list`."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-") and a != "-":
+            i += 2 if a in VALUE_FLAGS else 1
+            continue
+        if a in ("find", "list", "read", "current"):
+            return a, argv[:i] + argv[i + 1:]
+        break
+    return "find", argv
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        show_help(); sys.exit(0)
+
+    sub, argv = _split_sub(argv)
+
+    global INCLUDE_UP, SINCE_TS, UNTIL_TS
+    up_flags, argv = _pop_flags(argv, {"-u", "--up"})
+    INCLUDE_UP = bool(up_flags)
+    for opt in ("--since", "--until"):
+        if opt in argv:
+            k = argv.index(opt)
+            if k + 1 >= len(argv):
+                sys.exit(f"{opt} richiede un valore (es. 2h, 7d, 2026-07-01)")
+            value = parse_when(argv[k + 1])
+            del argv[k:k + 2]
+            if opt == "--since":
+                SINCE_TS = value
+            else:
+                UNTIL_TS = value
+
+    sources, argv = select_sources(argv)
+    if sources is None:
+        sources = ["claude"] if sub == "current" else list(PROVIDERS)
+
+    {"find": cmd_find, "list": cmd_list,
+     "read": cmd_read, "current": cmd_current}[sub](argv, sources)
+
+
+if __name__ == "__main__":
+    main()
